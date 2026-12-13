@@ -1,0 +1,25 @@
+{
+  "type": "FeatureCollection",
+  "name": "rondonia_amazon",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "name": "Rondonia Amazon (Ariquemes Buffer, Brazil)",
+        "region": "Amazonia"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [-62.32, -9.84],
+            [-62.22, -9.84],
+            [-62.22, -9.74],
+            [-62.32, -9.74],
+            [-62.32, -9.84]
+          ]
+        ]
+      }
+    }
+  ]
+}

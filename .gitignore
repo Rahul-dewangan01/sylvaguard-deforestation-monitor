@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Environment variables
+.env
+
+# Runtime cache, uploads, outputs, and local SQLite DB
+data/cache/
+data/uploads/
+outputs/
+db/*.db
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

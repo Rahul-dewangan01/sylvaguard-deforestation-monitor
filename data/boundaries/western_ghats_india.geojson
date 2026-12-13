@@ -1,0 +1,25 @@
+{
+  "type": "FeatureCollection",
+  "name": "western_ghats_india",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "name": "Western Ghats (Kodagu-Wayanad Corridor, India)",
+        "region": "South Asia"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [76.06, 11.76],
+            [76.16, 11.76],
+            [76.16, 11.86],
+            [76.06, 11.86],
+            [76.06, 11.76]
+          ]
+        ]
+      }
+    }
+  ]
+}

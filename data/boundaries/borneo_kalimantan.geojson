@@ -1,0 +1,25 @@
+{
+  "type": "FeatureCollection",
+  "name": "borneo_kalimantan",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "name": "Central Kalimantan (Borneo, Indonesia)",
+        "region": "Southeast Asia"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [113.86, -1.84],
+            [113.96, -1.84],
+            [113.96, -1.74],
+            [113.86, -1.74],
+            [113.86, -1.84]
+          ]
+        ]
+      }
+    }
+  ]
+}
