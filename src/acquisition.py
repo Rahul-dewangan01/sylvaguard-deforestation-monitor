@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,7 @@ class SceneMetadata:
     bbox: list[float]
     assets: dict[str, str]
     item: Any = None
+    processing_baseline: str = "02.00"
 
 
 def load_aoi_gdf(geojson_or_path: str | Path | dict[str, Any]) -> gpd.GeoDataFrame:
@@ -87,7 +89,7 @@ def search_stac_scenes(
         bbox=list(aoi_bbox),
         datetime=datetime_range,
         query=query,
-        max_items=max_items * 2,
+        max_items=max(20, max_items * 5),
     )
     items = sorted(
         list(search.items()),
@@ -113,6 +115,7 @@ def search_stac_scenes(
                 bbox=list(item.bbox) if item.bbox else list(aoi_bbox),
                 assets=assets,
                 item=item,
+                processing_baseline=str(item.properties.get("s2:processing_baseline", "02.00")),
             )
         )
     return results
@@ -125,6 +128,11 @@ def _determine_utm_crs(lon: float, lat: float) -> str:
     return f"EPSG:{epsg}"
 
 
+def _aoi_hash(bounds: tuple[float, float, float, float] | np.ndarray) -> str:
+    key = ",".join(f"{float(v):.5f}" for v in bounds)
+    return hashlib.md5(key.encode("utf-8")).hexdigest()[:10]
+
+
 def fetch_and_align_scene_bands(
     scene: SceneMetadata,
     aoi_gdf: gpd.GeoDataFrame,
@@ -135,11 +143,11 @@ def fetch_and_align_scene_bands(
     """Download AOI-clipped COG bands for a STAC scene, align to a common UTM grid, and save stacked GeoTIFF."""
     out_dir = out_dir or (CACHE_DIR / scene.collection)
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / f"{scene.year}_{scene.scene_id}.tif"
+    minx, miny, maxx, maxy = aoi_gdf.total_bounds
+    aoi_tag = _aoi_hash((minx, miny, maxx, maxy))
+    out_path = out_dir / f"{scene.year}_{scene.scene_id}_{aoi_tag}.tif"
     if out_path.exists():
         return out_path
-
-    minx, miny, maxx, maxy = aoi_gdf.total_bounds
     if target_crs is None:
         target_crs = _determine_utm_crs((minx + maxx) / 2.0, (miny + maxy) / 2.0)
 
@@ -193,10 +201,16 @@ def fetch_and_align_scene_bands(
                     dst_arr = np.where(valid, dst_arr * 0.0000275 - 0.2, np.nan)
                     dst_arr = np.clip(dst_arr, 0.0, 1.0)
                 else:
-                    # Sentinel-2 L2A PB04.00+ has -1000 offset, or 0..10000 scale
-                    # Standard reflectance = DN / 10000.0 (clipped to [0, 1])
+                    # Sentinel-2 L2A PB04.00+ introduced BOA_ADD_OFFSET = -1000
+                    try:
+                        baseline_val = float(scene.processing_baseline)
+                    except (TypeError, ValueError):
+                        baseline_val = 0.0
                     valid = np.isfinite(dst_arr) & (dst_arr > 0)
-                    dst_arr = np.where(valid, dst_arr / 10000.0, np.nan)
+                    if baseline_val >= 4.0:
+                        dst_arr = np.where(valid, (dst_arr - 1000.0) / 10000.0, np.nan)
+                    else:
+                        dst_arr = np.where(valid, dst_arr / 10000.0, np.nan)
                     dst_arr = np.clip(dst_arr, 0.0, 1.0)
 
             stacked[idx] = dst_arr
@@ -236,7 +250,9 @@ def fetch_esa_worldcover(
     stac_url: str = STAC_API_URL,
 ) -> Path | None:
     """Fetch ESA WorldCover 10m reference map aligned to the target grid."""
-    out_path = out_path or (CACHE_DIR / "esa_worldcover_reference.tif")
+    minx, miny, maxx, maxy = aoi_gdf.total_bounds
+    aoi_tag = _aoi_hash((minx, miny, maxx, maxy))
+    out_path = out_path or (CACHE_DIR / f"esa_worldcover_{aoi_tag}.tif")
     if out_path.exists():
         return out_path
 

@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import folium
-from folium.plugins import MousePosition
+from folium.plugins import Draw, MousePosition
 import geopandas as gpd
 import matplotlib
 matplotlib.use("Agg")
@@ -19,6 +19,7 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import rasterio
+import requests
 import streamlit as st
 from streamlit_folium import st_folium
 
@@ -171,6 +172,55 @@ def _array_to_rgba(
     mapped[~valid, 3] = 0
     mapped[valid, 3] = int(alpha * 255)
     return mapped
+
+
+def _make_basemap(lat: float, lon: float, zoom: int = 11, satellite_first: bool = False) -> folium.Map:
+    """Create a Folium map using free, unauthenticated basemaps (no CartoDB API key watermarks)."""
+    m = folium.Map(location=[lat, lon], zoom_start=zoom, tiles=None)
+    esri_dark = folium.TileLayer(
+        tiles="https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+        attr="Esri Dark Gray Canvas",
+        name="Dark Gray Canvas (Esri)",
+        overlay=False,
+    )
+    esri_sat = folium.TileLayer(
+        tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+        attr="Esri World Imagery",
+        name="Satellite Imagery (Esri)",
+        overlay=False,
+    )
+    osm = folium.TileLayer(
+        tiles="OpenStreetMap",
+        name="OpenStreetMap",
+        overlay=False,
+    )
+    if satellite_first:
+        esri_sat.add_to(m)
+        esri_dark.add_to(m)
+        osm.add_to(m)
+    else:
+        esri_dark.add_to(m)
+        esri_sat.add_to(m)
+        osm.add_to(m)
+    return m
+
+
+def _geocode_place(query: str) -> tuple[float, float, str] | None:
+    """Geocode a place name using OpenStreetMap Nominatim."""
+    try:
+        resp = requests.get(
+            "https://nominatim.openstreetmap.org/search",
+            params={"q": query, "format": "json", "limit": 1},
+            headers={"User-Agent": "SylvaGuard-GIS/1.0"},
+            timeout=8,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        if data:
+            return float(data[0]["lat"]), float(data[0]["lon"]), str(data[0].get("display_name", query))
+    except Exception:
+        pass
+    return None
 
 
 def _get_wgs84_bounds(crs: str, transform: rasterio.Affine, height: int, width: int) -> list[list[float]]:
@@ -368,13 +418,15 @@ def _run_full_pipeline(
         pixel_area_ha=pixel_area_ha,
     )
 
-    # Experimental Risk Prediction
+    # Experimental Risk Prediction (leak-free: trained on baseline pre-change state, scored on latest state)
     risk_res = predict_future_loss_risk(
         latest_class=class_maps[years[-1]],
         change_map=change_res.change_map,
         latest_indices=indices_by_year[years[-1]],
         resolution_m=ref_raster.resolution_m,
         pixel_area_ha=pixel_area_ha,
+        baseline_class=class_maps[years[0]],
+        baseline_indices=indices_by_year[years[0]],
     )
 
     # Scientific Validation (against ESA WorldCover on latest/closest year)
@@ -465,9 +517,18 @@ with st.sidebar:
     else:
         aoi_choice = st.selectbox(
             "Study Area Source",
-            list(STUDY_AREAS.keys()) + ["Upload GeoJSON/Shapefile", "Enter Coordinates (BBox)"],
+            ["Draw / Search Any Area"] + list(STUDY_AREAS.keys()) + ["Upload GeoJSON/Shapefile", "Enter Coordinates (BBox)"],
         )
-        if aoi_choice in STUDY_AREAS:
+        if aoi_choice == "Draw / Search Any Area":
+            if "custom_aoi_gdf" in st.session_state:
+                aoi_gdf = st.session_state["custom_aoi_gdf"]
+                study_area_name = st.session_state.get("custom_aoi_name", "Custom Drawn Area")
+            else:
+                study_area_name = "Rondonia Amazon (Brazil)"
+                aoi_gdf = load_aoi_gdf(STUDY_AREAS[study_area_name]["file"])
+            def_s, def_e = "06-01", "09-30"
+            def_years = [2020, 2022, 2024]
+        elif aoi_choice in STUDY_AREAS:
             study_area_name = aoi_choice
             aoi_gdf = load_aoi_gdf(STUDY_AREAS[aoi_choice]["file"])
             def_s, def_e = STUDY_AREAS[aoi_choice]["default_season"]
@@ -645,14 +706,111 @@ if nav == "1. Home Dashboard":
 # -------------------- 2. STUDY AREA & DATA --------------------
 elif nav == "2. Study Area & Data":
     st.title("🗺️ Study Area & Satellite Scene Acquisition")
+
+    # Flexible Any-Area Selector (Search + Draw on Map + Live STAC Analysis)
+    with st.expander("🌍 Select or Draw ANY Custom Study Area on Earth (Live Satellite Mode)", expanded=True):
+        sc1, sc2, sc3 = st.columns([2.2, 1, 1])
+        place_query = sc1.text_input("Search any forest, city, or region (e.g., Sundarbans, Western Ghats, Congo Basin)", value="")
+        box_km = sc2.number_input("Search Box Size (km)", min_value=2.0, max_value=30.0, value=10.0, step=2.0)
+        if sc3.button("🔍 Jump to Location", use_container_width=True) and place_query.strip():
+            geo = _geocode_place(place_query.strip())
+            if geo:
+                g_lat, g_lon, g_name = geo
+                # ~0.009 deg per km at equator; adjust lon by cos(lat)
+                half_dlat = (box_km / 2.0) / 111.0
+                half_dlon = (box_km / 2.0) / max(20.0, 111.0 * abs(np.cos(np.radians(g_lat))))
+                custom_gdf = load_aoi_gdf({"bbox": [g_lon - half_dlon, g_lat - half_dlat, g_lon + half_dlon, g_lat + half_dlat]})
+                st.session_state["custom_aoi_gdf"] = custom_gdf
+                st.session_state["custom_aoi_name"] = g_name.split(",")[0][:40]
+                st.success(f"Centered on **{g_name}** ({g_lat:.4f}°, {g_lon:.4f}°)")
+            else:
+                st.warning("Location not found. Try a broader place name or draw directly on the map below.")
+
+        active_aoi = st.session_state.get("custom_aoi_gdf", res["aoi_gdf"])
+        abounds = active_aoi.total_bounds
+        clat, clon = (abounds[1] + abounds[3]) / 2.0, (abounds[0] + abounds[2]) / 2.0
+
+        draw_map = _make_basemap(clat, clon, zoom=11, satellite_first=True)
+        folium.GeoJson(
+            active_aoi,
+            name="Current Study Area",
+            style_function=lambda _: {"color": "#34d399", "weight": 2.5, "fillOpacity": 0.15},
+        ).add_to(draw_map)
+        Draw(
+            export=False,
+            draw_options={"polyline": False, "circle": False, "circlemarker": False, "marker": False, "polygon": True, "rectangle": True},
+            edit_options={"edit": False},
+        ).add_to(draw_map)
+        MousePosition().add_to(draw_map)
+        folium.LayerControl(collapsed=True).add_to(draw_map)
+
+        st.caption("Use the **rectangle (□)** or **polygon (⬠)** tool on the left of the map to draw any custom area anywhere in the world.")
+        draw_out = st_folium(draw_map, height=400, use_container_width=True, key="aoi_draw_map")
+
+        if draw_out and draw_out.get("last_active_drawing"):
+            drawn_feat = draw_out["last_active_drawing"]
+            try:
+                drawn_gdf = load_aoi_gdf(drawn_feat)
+                st.session_state["custom_aoi_gdf"] = drawn_gdf
+                st.session_state["custom_aoi_name"] = "Custom Drawn Area"
+                active_aoi = drawn_gdf
+            except Exception as exc:
+                st.warning(f"Invalid drawn geometry: {exc}")
+
+        # Show custom AOI bounds & direct Live Analysis trigger
+        b_cur = active_aoi.total_bounds
+        approx_w_km = abs(b_cur[2] - b_cur[0]) * 111.0 * abs(np.cos(np.radians((b_cur[1] + b_cur[3]) / 2.0)))
+        approx_h_km = abs(b_cur[3] - b_cur[1]) * 111.0
+        st.info(
+            f"**Selected Custom AOI:** `{st.session_state.get('custom_aoi_name', res['study_area_name'])}` | "
+            f"Bounds: `[{b_cur[0]:.4f}, {b_cur[1]:.4f}, {b_cur[2]:.4f}, {b_cur[3]:.4f}]` (~{approx_w_km:.1f} km × {approx_h_km:.1f} km)"
+        )
+
+        lc1, lc2, lc3, lc4 = st.columns([1.2, 1.5, 1, 1.3])
+        live_sat = lc1.selectbox("Satellite", ["sentinel-2-l2a", "landsat-c2-l2"], key="live_sat_page")
+        live_years = lc2.multiselect("Years (2+)", [2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025, 2026], default=[2020, 2022, 2024], key="live_yrs_page")
+        live_cloud = lc3.slider("Max Cloud %", 5, 60, 25, key="live_cld_page")
+        live_season = lc4.text_input("Season (MM-DD to MM-DD)", value="06-01 to 09-30", key="live_sea_page")
+
+        if st.button("🚀 Analyze Selected Custom Area (Live STAC)", type="primary", use_container_width=True):
+            if len(live_years) < 2:
+                st.error("Select at least 2 years.")
+            elif approx_w_km * approx_h_km > 2500:
+                st.error("Area exceeds 2,500 km² (50 km × 50 km). Please draw a smaller study area for interactive processing.")
+            else:
+                parts = [p.strip() for p in live_season.split("to")]
+                s_start, s_end = (parts[0], parts[1]) if len(parts) == 2 else ("06-01", "09-30")
+                try:
+                    with st.spinner("Querying Planetary Computer STAC & processing satellite imagery for your custom area..."):
+                        st.session_state["results"] = _run_full_pipeline(
+                            aoi_gdf=active_aoi,
+                            study_area_name=st.session_state.get("custom_aoi_name", "Custom Drawn Area"),
+                            mode="Live Satellite STAC (Planetary Computer)",
+                            satellite_source=live_sat,
+                            years=live_years,
+                            season_start=s_start,
+                            season_end=s_end,
+                            cloud_threshold=float(live_cloud),
+                            ndvi_forest_thresh=ndvi_forest_thresh,
+                            ndvi_veg_thresh=ndvi_veg_thresh,
+                            ndmi_forest_thresh=ndmi_forest_thresh,
+                            ndvi_drop_thresh=ndvi_drop_thresh,
+                            clf_method=clf_method,
+                        )
+                    st.success("Custom area analysis completed! Switch to Home Dashboard or Interactive GIS Map to inspect results.")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Live STAC acquisition error: {exc}")
+
     col1, col2 = st.columns([1.2, 1])
     with col1:
-        st.subheader("Validated Study Boundary")
+        st.subheader("Active Analyzed Boundary")
         bounds = res["aoi_gdf"].total_bounds
         center_lat, center_lon = (bounds[1] + bounds[3]) / 2, (bounds[0] + bounds[2]) / 2
-        m = folium.Map(location=[center_lat, center_lon], zoom_start=11, tiles="CartoDB dark_matter")
+        m = _make_basemap(center_lat, center_lon, zoom=11, satellite_first=False)
         folium.GeoJson(res["aoi_gdf"], style_function=lambda _: {"color": "#34d399", "weight": 2.5, "fillOpacity": 0.15}).add_to(m)
-        st_folium(m, height=380, use_container_width=True)
+        folium.LayerControl(collapsed=True).add_to(m)
+        st_folium(m, height=340, use_container_width=True, key="active_aoi_preview")
     with col2:
         st.subheader("Acquired Satellite Scenes")
         scenes_df = pd.DataFrame(res["scenes_meta"])
@@ -660,9 +818,9 @@ elif nav == "2. Study Area & Data":
         st.markdown(
             f"""
             - **CRS:** `{res['rasters'][years[0]].crs}`
-            - **Spatial Resolution:** `{res['rasters'][years[0]].resolution_m} m`
+            - **Spatial Resolution:** `{res['rasters'][years[0]].resolution_m:.2f} m`
             - **Single Pixel Area:** `{res['pixel_area_ha']} ha`
-            - **Seasonal Window:** `{season_start}` to `{season_end}`
+            - **Active Study Area:** `{res['study_area_name']}`
             """
         )
 
@@ -746,7 +904,8 @@ elif nav == "4. Classification & Change":
     st.dataframe(annual_df, use_container_width=True)
     st.markdown(
         "**Formula:** Area (ha) = `Pixel_Count × (|dx × dy| / 10,000)` in projected UTM coordinates. "
-        "Probable Forest Loss requires both canopy greenness drop (`ΔNDVI ≤ threshold`) and moisture/burn corroboration (`ΔNDMI` or `ΔNBR`) to avoid false seasonal alarms."
+        "Probable Forest Loss requires both canopy greenness drop (`ΔNDVI ≤ threshold`) and moisture/burn corroboration (`ΔNDMI` or `ΔNBR`) to avoid false seasonal alarms. "
+        "*Note:* `Net Change (Gain − Loss)` excludes pixels flagged as **Uncertain / Seasonal Change**, so it may differ slightly from `Latest Forest − Baseline Forest`."
     )
 
 # -------------------- 5. HOTSPOTS & RISK AI --------------------
@@ -803,13 +962,7 @@ elif nav == "6. Interactive GIS Map":
     c_lat = (wgs_bounds[0][0] + wgs_bounds[1][0]) / 2.0
     c_lon = (wgs_bounds[0][1] + wgs_bounds[1][1]) / 2.0
 
-    m = folium.Map(location=[c_lat, c_lon], zoom_start=12, tiles="CartoDB dark_matter")
-    folium.TileLayer(
-        tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-        attr="Esri World Imagery",
-        name="Satellite Imagery (Esri)",
-        overlay=False,
-    ).add_to(m)
+    m = _make_basemap(c_lat, c_lon, zoom=12, satellite_first=True)
 
     # Layer 1: Latest NDVI
     ndvi_rgba = _array_to_rgba(res["indices_by_year"][years[-1]]["NDVI"], cmap_name="YlGn", vmin=-0.1, vmax=0.85, alpha=opacity)
